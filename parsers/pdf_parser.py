@@ -11,6 +11,15 @@ load_dotenv()  # Load environment variables from .env
 def parse_pdf(input_file, bank_country_code, password=None):
     with pdfplumber.open(input_file, password=password) as pdf:
         if len(pdf.pages) > 0:
+            # PBB introduced a different statement layout in July 2026.  Its
+            # signed Amount column is more reliable to parse from text than
+            # from pdfplumber's inferred table grid.
+            if bank_country_code == "PBB_MY" and any(
+                "Transaction History - PLUS SAVINGS ACCT" in (page.extract_text() or "")
+                for page in pdf.pages
+            ):
+                return pbb_plus_savings_formatter(pdf)
+
             # print(f"Number of pages: {len(pdf.pages)}")
             headers = pdf.pages[0].extract_table()[0] if pdf.pages[0].extract_table() else []
             # print(f"Headers: {headers}")  # Headers
@@ -52,6 +61,89 @@ def parse_pdf(input_file, bank_country_code, password=None):
             # print(df)
             return df
         return pd.DataFrame()  # Return an empty DataFrame if no pages are found
+
+
+def pbb_plus_savings_formatter(pdf):
+    """Parse PBB's PLUS SAVINGS statement into the final application schema.
+
+    The statement displays transactions newest-first with a signed ``Amount``
+    and a separate ``Current Balance``.  A record can span several lines, so
+    the parser groups every line from a date through the next date before
+    removing the two right-hand monetary values.
+    """
+    currency_marker = re.compile(r"(?<!\w)(-?)RM\b")
+    decimal_amount = re.compile(r"(?<!\d)([\d,]+\.\d{2})(?!\d)")
+    transaction_date = re.compile(r"\b(\d{1,2}\s+[A-Za-z]{3}\s+\d{4})\b")
+    footer = re.compile(
+        r"\b(?:Note:|This is a computer generated receipt|Public Bank Berhad|"
+        r"Public Islamic Bank Berhad)\b",
+        re.IGNORECASE,
+    )
+    rows = []
+
+    for page in pdf.pages:
+        text = page.extract_text(x_tolerance=2, y_tolerance=3) or ""
+        all_markers = list(currency_marker.finditer(text))
+
+        # The visual order of each PBB row is:
+        #   description + RM markers, then Date, then description continuation
+        #   + the amount/balance values.  Splitting at a date therefore joins
+        # the end of one transaction to the beginning of the next.  The two
+        # RM markers are the stable row boundary instead.
+        for index in range(0, len(all_markers) - 1, 2):
+            transaction_marker, balance_marker = all_markers[index:index + 2]
+            next_start = (
+                all_markers[index + 2].start()
+                if index + 2 < len(all_markers)
+                else len(text)
+            )
+            block_after_markers = text[balance_marker.end():next_start]
+            if footer.search(block_after_markers):
+                block_after_markers = block_after_markers[:footer.search(block_after_markers).start()]
+
+            date_match = transaction_date.search(block_after_markers)
+            if not date_match:
+                continue
+
+            decimal_values = list(decimal_amount.finditer(block_after_markers))
+            if len(decimal_values) < 2:
+                continue
+            transaction_amount, balance_amount = decimal_values[:2]
+            amount = float(transaction_amount.group(1).replace(',', ''))
+            if transaction_marker.group(1) == '-':
+                amount = -amount
+            balance = float(balance_amount.group(1).replace(',', ''))
+            if balance_marker.group(1) == '-':
+                balance = -balance
+
+            line_start = text.rfind('\n', 0, transaction_marker.start()) + 1
+            description_prefix = text[line_start:transaction_marker.start()]
+            description_suffix = block_after_markers[
+                date_match.end():transaction_amount.start()
+            ]
+            description = f"{description_prefix} {description_suffix}"
+            description = re.sub(r"\s+", " ", description).strip()
+            if not description:
+                continue
+
+            rows.append({
+                "date": date_match.group(1),
+                "description": description,
+                "bank_type": "PBB",
+                "currency": "MYR",
+                "amount": amount,
+                "balance": balance,
+                "status": pd.NA,
+                "transactionType": pd.NA,
+            })
+
+    return pd.DataFrame(
+        rows,
+        columns=[
+            "date", "description", "bank_type", "currency", "amount",
+            "balance", "status", "transactionType",
+        ],
+    )
 
 def cimb_sg_formatter(text):
     # Step 1: Locate the header line

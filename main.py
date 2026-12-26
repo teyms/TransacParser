@@ -51,7 +51,7 @@ if __name__ == "__main__":
 
     prev_month_date = (datetime.now().replace(day=1) - timedelta(days=1)).strftime("%Y%m")
     # print('prev_month_date', prev_month_date)
-    # prev_month_date = '202601'
+    # prev_month_date = '202609'
     yyyymm = prev_month_date if GLOBAL_CONFIG["read_date_format"]["format"] is None else GLOBAL_CONFIG["read_date_format"]["format"]
     all_dfs = []
     standardize_headers = None
@@ -81,8 +81,12 @@ if __name__ == "__main__":
         
         bank_code = bank_country_code.split('_')[0]  # Extract bank code from the key
         country_code = bank_country_code.split('_')[1]  # Extract country code from the key
-        # Apply header mapping
-        df = apply_header_mapping(df, bank_code, country_code, mapping_path='bank_mappings.json')
+        # Some layout-specific parsers (currently PBB PLUS SAVINGS) return
+        # the final canonical schema directly.  Do not discard those columns
+        # through the legacy bank-header mapping.
+        canonical_columns = {'date', 'description', 'bank_type', 'currency', 'amount', 'balance', 'status', 'transactionType'}
+        if not canonical_columns.issubset(df.columns):
+            df = apply_header_mapping(df, bank_code, country_code, mapping_path='bank_mappings.json')
         # print(f"\n{df}") 
         df = format_transaction_date(df, bank_country_code, yyyymm)
         # print(f"\n{df}") 

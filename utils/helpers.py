@@ -76,7 +76,7 @@ def format_transaction_date(df, bank_country_code, yyyymm):
         # Try each format until one works
         for fmt in date_formats:
             try:
-                df['date'] = pd.to_datetime(df['date'], format='%d %b %Y', errors='raise')
+                df['date'] = pd.to_datetime(df['date'], format=fmt, errors='raise')
                 break
             except ValueError:
                 continue
@@ -84,8 +84,16 @@ def format_transaction_date(df, bank_country_code, yyyymm):
             # If none of the formats worked, fall back to dayfirst=True
             df['date'] = pd.to_datetime(df['date'], dayfirst=True, errors='coerce')
     
-    # Format all dates consistently to 'dd-mm-yyyy'
-    df['date'] = df['date'].dt.strftime('%d-%m-%Y')
+    # Final canonical display format: d/m/yyyy (for example, 1/6/2026).
+    # Construct from date parts instead of using platform-specific strftime
+    # modifiers to remove leading zeroes.
+    df['date'] = (
+        df['date'].dt.day.astype('Int64').astype(str)
+        + '/'
+        + df['date'].dt.month.astype('Int64').astype(str)
+        + '/'
+        + df['date'].dt.year.astype('Int64').astype(str)
+    )
     
     
     return df
@@ -174,7 +182,44 @@ def standardize_output_records(df, bank_country_code):
                     else:
                         df[col] = pd.NA
 
-            case "CIMB_MY"| "CIMB_SG":
+            case "CIMB_SG":
+                if col not in df.columns:
+                    if col == 'currency': df[col] = currency_mapping[bank_country_code_split[-1]]
+                    elif col == 'bank_type': df[col] = bank_country_code_split[0]
+                    elif col == 'amount':
+                        # cimb_sg_formatter derives withdrawals from the
+                        # running balance, so they are already negative.
+                        # Add the signed components; subtracting amount-
+                        # would turn a withdrawal positive.
+                        df['amount+'] = (
+                            df['amount+']
+                            .astype(str)
+                            .str.replace(',', '', regex=False)
+                            .str.replace('MYR', '', regex=False)
+                            .apply(pd.to_numeric, errors='coerce')
+                        )
+                        df['amount-'] = (
+                            df['amount-']
+                            .astype(str)
+                            .str.replace(',', '', regex=False)
+                            .str.replace('MYR', '', regex=False)
+                            .apply(pd.to_numeric, errors='coerce')
+                        )
+                        df[col] = df['amount+'].fillna(0) + df['amount-'].fillna(0)
+                    else:
+                        df[col] = pd.NA
+                else:
+                    if col == 'balance':
+                        df['balance'] = (
+                            df['balance']
+                            .astype(str)
+                            .str.replace(',', '', regex=False)
+                            .str.replace('MYR', '', regex=False)
+                            .apply(pd.to_numeric, errors='coerce')
+                        )
+                        df[col] = df['balance']
+
+            case "CIMB_MY":
                 if col not in df.columns:
                     if col == 'currency': df[col] = currency_mapping[bank_country_code_split[-1]]
                     elif col == 'bank_type': df[col] = bank_country_code_split[0]
